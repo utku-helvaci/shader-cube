@@ -31,6 +31,9 @@ if [ "$GPU" = 1 ]; then
     if [ ! -f "$CUDA_ROOT/bin/nvcc.exe" ]; then
         echo "unpacking CUDA into $CUDA_ROOT"
         TMP=$(mktemp -d)
+        # Clean up partial downloads/extractions even if curl or unzip fails.
+        trap 'rm -rf "$TMP"' EXIT HUP INT TERM
+        mkdir -p "$CUDA_ROOT" "$TMP/x"
         echo "$CUDA_PACKAGES" | while read -r rel sha; do
             [ -n "$rel" ] || continue
             f=$TMP/$(basename "$rel")
@@ -38,10 +41,14 @@ if [ "$GPU" = 1 ]; then
             echo "$sha  $f" | sha256sum -c --status - || { echo "checksum mismatch: $rel" >&2; exit 1; }
             if command -v unzip >/dev/null; then unzip -q "$f" -d "$TMP/x"
             else powershell -NoProfile -Command "Expand-Archive -Force '$(win "$f")' '$(win "$TMP/x")'"; fi
+            # Process each archive independently: retaining every ZIP and every
+            # expanded archive until the end needlessly multiplies peak disk use.
+            for d in "$TMP"/x/*/; do cp -r "$d". "$CUDA_ROOT/"; done
+            rm -rf "$TMP/x"/*
+            rm -f "$f"
         done
-        mkdir -p "$CUDA_ROOT"
-        for d in "$TMP"/x/*/; do cp -r "$d". "$CUDA_ROOT/"; done
         rm -rf "$TMP"
+        trap - EXIT HUP INT TERM
     fi
     CUDACXX=$(win "$CUDA_ROOT/bin/nvcc.exe")
     CUDAToolkit_ROOT=$(win "$CUDA_ROOT")
