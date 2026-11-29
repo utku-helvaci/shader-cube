@@ -33,7 +33,7 @@ docker run --rm -v "$APPIMAGE:/app/shader-cube.AppImage:ro" -v "$OUT:/out" "$BAS
     xvfb-run -a $app --api gles --screenshot /out/gles.png
     xvfb-run -a $app --api gles $galton --physics cpu --screenshot /out/gles-galton.png
     echo "--- OpenGL 4.3 (llvmpipe, Xvfb)"
-    xvfb-run -a $app --api gl --screenshot /out/gl.png
+    xvfb-run -a $app --api gl --physics compute --screenshot /out/gl.png
     xvfb-run -a $app --api gl $galton --physics compute --screenshot /out/gl-galton.png
     chown -R "$(stat -c %u:%g /out)" /out
 '

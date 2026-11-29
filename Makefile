@@ -14,7 +14,7 @@ PKGS     ?= glfw3 epoxy shaderc libpng
 CFLAGS   += $(shell $(PKG_CONFIG) --cflags $(PKGS)) -Ithird_party/volk -Ithird_party/stb
 LDLIBS    = $(shell $(PKG_CONFIG) --libs $(PKGS)) -lm
 
-SRC = main scene_cube scene_galton ui gpuphys plat gfx_gl gfx_vk imgout
+SRC = main scene_cube scene_galton ui gpuphys gpurigid plat gfx_gl gfx_vk imgout
 OBJ = $(SRC:%=build/%.o) build/volk.o
 HDR = $(wildcard src/*.h)
 

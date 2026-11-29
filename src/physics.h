@@ -33,12 +33,21 @@ typedef struct Phys Phys;
 
 enum { PHYS_CUBE = 0, PHYS_LIGHT = 1 };
 
+/* A box of debris, as the scene lays them out (the same for every engine). */
+typedef struct {
+    float pos[3];
+    float rot[4];   /* quaternion xyzw */
+    float half[3];  /* half extents */
+    float material; /* passed through to the instance data */
+} PhysBody;
+
 typedef struct {
     float room_half[3];
     float cube_half, light_radius;
-    int debris;     /* number of debris bodies */
+    const PhysBody *bodies;
+    int nbodies;
     int gpu;        /* use the CUDA pipeline (falls back to CPU if unavailable) */
-    unsigned seed;
+    unsigned seed;  /* for the blasts' random variation */
 } PhysDesc;
 
 PHYS_API int phys_available(void);

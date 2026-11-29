@@ -538,7 +538,7 @@ static void usage(const char *argv0) {
            "  --scene cube|galton    start in this scene (default cube); F1 switches\n"
            "  --physics auto|gpu|cpu|compute|off\n"
            "                         auto: PhysX on the GPU (CUDA) when rendering on NVIDIA, else on the CPU;\n"
-           "                         compute: compute-shader physics (Galton board); --physx is the same\n"
+           "                         compute: the compute-shader engine (every scene); --physx is the same\n"
            "  --debris N             cube: PhysX debris bodies (default 600)\n"
            "  --balls N  --rows N    Galton board: balls (default 1200) and rows of pegs (default 14)\n"
            "  --shaders DIR  --res N  --view FACE  --stop 1,3   cube: face shaders, their size, ...\n"

@@ -157,41 +157,16 @@ extern "C" Phys *phys_create(const PhysDesc *d, char *info, int infolen) {
         p->scene->addActor(*p->kin[k]);
     }
 
-    /* Debris: bricks on a shuffled jittered grid in the air, so they rain
-     * down at start-up, keeping clear of where the cube and light begin. */
-    const float cell = 0.5f;
-    int nx = (int)((2.0f * d->room_half[0] - 0.8f) / cell), nz = (int)((2.0f * d->room_half[2] - 0.8f) / cell);
-    int layers = 1 + d->debris / (nx * nz > 0 ? nx * nz : 1);
-    int ncells = nx * nz * (layers + 2);
-    int *cells = (int *)malloc(sizeof(int) * (size_t)ncells);
-    int nc = 0;
-    for (int i = 0; i < nx * nz * (layers + 2); i++) {
-        int ix = i % nx, iz = (i / nx) % nz, iy = i / (nx * nz);
-        float x = -d->room_half[0] + 0.4f + (ix + 0.5f) * cell, z = -d->room_half[2] + 0.4f + (iz + 0.5f) * cell;
-        float y = -d->room_half[1] + 1.2f + (float)iy * cell;
-        float dc = sqrtf(x * x + (y - 1.5f) * (y - 1.5f) + z * z);
-        float dl = sqrtf((x + 4) * (x + 4) + (y - 3) * (y - 3) + (z - 3) * (z - 3));
-        if (dc > 2.6f && dl > 0.9f) cells[nc++] = i;
-    }
-    for (int i = nc - 1; i > 0; i--) { /* Fisher-Yates */
-        int j = (int)(p->rng.next() * (float)(i + 1)) % (i + 1);
-        int t = cells[i]; cells[i] = cells[j]; cells[j] = t;
-    }
-    p->n = d->debris < nc ? d->debris : nc;
+    /* Debris: the boxes the scene laid out. */
+    p->n = d->nbodies;
     p->body = (PxRigidDynamic **)calloc((size_t)(p->n ? p->n : 1), sizeof *p->body);
     p->shape = (float *)calloc((size_t)(p->n ? p->n : 1) * 4, sizeof(float));
     PxActor **actors = (PxActor **)malloc(sizeof(PxActor *) * (size_t)(p->n ? p->n : 1));
     for (int b = 0; b < p->n; b++) {
-        int i = cells[b];
-        int ix = i % nx, iz = (i / nx) % nz, iy = i / (nx * nz);
-        PxVec3 pos(-d->room_half[0] + 0.4f + (ix + p->rng.range(0.3f, 0.7f)) * cell,
-                   -d->room_half[1] + 1.2f + (float)iy * cell,
-                   -d->room_half[2] + 0.4f + (iz + p->rng.range(0.3f, 0.7f)) * cell);
-        PxVec3 axis(p->rng.range(-1, 1), p->rng.range(-1, 1), p->rng.range(-1, 1));
-        PxQuat rot = axis.magnitude() > 1e-3f ? PxQuat(p->rng.range(0, 6.2831853f), axis.getNormalized())
-                                               : PxQuat(PxIdentity);
-        PxVec3 he(p->rng.range(0.05f, 0.16f), p->rng.range(0.05f, 0.12f), p->rng.range(0.05f, 0.16f));
-        PxRigidDynamic *body = p->physics->createRigidDynamic(PxTransform(pos, rot));
+        const PhysBody *s = &d->bodies[b];
+        PxVec3 he(s->half[0], s->half[1], s->half[2]);
+        PxTransform pose(PxVec3(s->pos[0], s->pos[1], s->pos[2]), PxQuat(s->rot[0], s->rot[1], s->rot[2], s->rot[3]));
+        PxRigidDynamic *body = p->physics->createRigidDynamic(pose);
         PxRigidActorExt::createExclusiveShape(*body, PxBoxGeometry(he), *p->mat);
         PxRigidBodyExt::updateMassAndInertia(*body, 600.0f);
         body->setRigidBodyFlag(PxRigidBodyFlag::eENABLE_SPECULATIVE_CCD, true);
@@ -202,12 +177,11 @@ extern "C" Phys *phys_create(const PhysDesc *d, char *info, int infolen) {
         p->shape[b * 4 + 0] = he.x;
         p->shape[b * 4 + 1] = he.y;
         p->shape[b * 4 + 2] = he.z;
-        p->shape[b * 4 + 3] = (float)((int)(p->rng.next() * 4.0f) & 3);
+        p->shape[b * 4 + 3] = s->material;
         actors[b] = body;
     }
     if (p->n) p->scene->addActors(actors, (PxU32)p->n);
     free(actors);
-    free(cells);
 
     if (p->cuda)
         snprintf(info, (size_t)infolen, "PhysX %d.%d.%d: %d bodies on the GPU (CUDA: %s, %d SMs)",

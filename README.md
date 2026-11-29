@@ -2,8 +2,10 @@
 
 Two real-time scenes rendered with OpenGL ES 3.1, OpenGL 4.3 or Vulkan 1.3, on Linux and Windows, live or offline to image files:
 
-- **Shader cube**: a cube with a Shadertoy shader on each face, bouncing around a room with a moving light. The faces emit light: each one acts as an area light on the room, and the floor reflects the cube. Hundreds of PhysX rigid bodies litter the floor and get knocked around by the cube and the light.
-- **Galton board**: steel balls run from a hopper through rows of pins, between two glass panes, into bins, where they pile up into a normal distribution. The balls are simulated by NVIDIA PhysX (on the GPU with CUDA, or on the CPU) or by a physics engine written in compute shaders.
+- **Shader cube**: a cube with a Shadertoy shader on each face, bouncing around a room with a moving light. The faces emit light: each one acts as an area light on the room, and the floor reflects the cube. Hundreds of rigid bricks litter the floor and get knocked around by the cube and the light.
+- **Galton board**: steel balls run from a hopper through rows of pins, between two glass panes, into bins, where they pile up into a normal distribution.
+
+Both scenes simulate their bodies with any of three physics engines, switchable at any time: NVIDIA PhysX on the GPU (CUDA), PhysX on the CPU, or engines written in compute shaders.
 
 **F1** opens the settings menu: the scene, its physics and look, and the display.
 
@@ -45,10 +47,10 @@ It holds the scene choice; the scene's own settings (physics engine, numbers of 
 | drag elsewhere, right-drag | orbit the camera; `F3` returns to the auto camera |
 | `1`–`6` | stop / restart that face shader (every cube face using it); a stopped face keeps its last frame and resumes from the same time |
 | `F6` / `F7` | view each face shader full-window / back to the room |
-| `F8` | blast the PhysX debris |
+| `F8` | blast the debris into the air |
 | `F2` pause · `F5` reload shaders · `Esc` quit | |
 
-The debris runs on PhysX (GPU or CPU, see below); the menu changes its engine and number of bodies.
+The menu changes the debris' physics engine and number of bricks (or turns it off).
 
 ### Galton board
 
@@ -80,18 +82,25 @@ The submodule is never modified. The script copies its `physx/` directory to `bu
     git -C third_party/PhysX fetch --depth 1 origin tag TAG && git -C third_party/PhysX checkout TAG
     git add third_party/PhysX
 
-The next `make physx` then starts over from the new sources. `make clean` keeps the PhysX build, `make distclean` removes it. Without PhysX, `make` still builds: the cube scene has no debris and the Galton board uses the compute shaders.
+The next `make physx` then starts over from the new sources. `make clean` keeps the PhysX build, `make distclean` removes it. Without PhysX, `make` still builds, and both scenes use the compute shaders.
 
 ### Compute shaders
 
-`src/gpuphys.c`: the Galton board's balls simulated entirely on the GPU, through the same rendering interface as everything else (OpenGL 4.3, OpenGL ES 3.1 or Vulkan; not OpenGL ES 3.0). Position-based dynamics with eight or more substeps per frame:
+Physics simulated entirely on the GPU, through the same rendering interface as everything else (OpenGL 4.3, OpenGL ES 3.1 or Vulkan; not OpenGL ES 3.0), one engine per kind of body. Each scene describes its world once (the bricks' boxes, the board's pins and walls), and PhysX and the compute shaders start from the same description. The bodies never come back to the CPU: an engine's last pass writes the instance buffer the renderer draws them from.
+
+`src/gpurigid.c`, the cube scene's bricks: rigid boxes with extended position-based dynamics (XPBD, after Müller et al. 2020), 240 steps a second, following the cube and the light step by step as PhysX does:
+
+1. integrate velocity and spin into a predicted pose;
+2. sort the boxes into a uniform grid with atomic counters;
+3. two Jacobi iterations: each box finds its contacts (its corners against the walls, corners of neighbouring boxes and its own in each other, points of the box against the cube and the cube's corners in it, the light as a sphere) and moves and turns by each contact's generalized inverse mass, sharing it with the other box;
+4. velocities and spin follow from the corrected pose, with restitution and Coulomb friction; boxes at rest for half a second sleep until something moves into them or a blast (`F8`) wakes them.
+
+`src/gpuphys.c`, the Galton board's balls: position-based dynamics with eight or more substeps per frame:
 
 1. integrate gravity and predict positions;
 2. sort the balls into a uniform grid with atomic counters;
 3. two Jacobi iterations push overlapping balls apart and out of the pins and walls (found through a coarse grid of the statics), and keep them between the panes;
 4. velocities follow from the corrected positions, with restitution and Coulomb friction against the statics; balls that come to rest in a bin freeze and become support for the next ones.
-
-The balls never come back to the CPU: the last pass writes the instance buffer the renderer draws them from.
 
 ## Options
 
@@ -99,7 +108,7 @@ The balls never come back to the CPU: the last pass writes the instance buffer t
 |---|---|
 | `--scene cube\|galton` | the scene to start with (default cube) |
 | `--api gles\|gl\|vulkan` | OpenGL ES 3.1 (3.0 without compute shaders; default), OpenGL 4.3 core, or Vulkan 1.3 |
-| `--physics auto\|gpu\|cpu\|compute\|off` | PhysX on the GPU or CPU, or the compute shaders (Galton board); `--physx` is the same |
+| `--physics auto\|gpu\|cpu\|compute\|off` | PhysX on the GPU or CPU, or the compute shaders, in either scene; `--physx` is the same |
 | `--vsync on\|off` | sync to the display (default on) |
 | `--fps-limit N` | cap the frame rate at N fps |
 | `--size WxH` | window size, or output size offline (default 1600x900; 1920x1080 for `--record`) |
@@ -134,7 +143,7 @@ Images are encoded on background threads. Ctrl+C stops early and still writes ev
 
 The [Releases](../../releases) page has `shader-cube-VERSION-windows-x86_64.zip` next to the AppImage: unpack it and start `shader-cube.exe`. It holds the program, the DLLs it needs, the shaders and fonts, PhysX (`shader-cube-physx.dll` and, for the GPU, `PhysXGpu_64.dll`), and the license notices. The GPU drivers and the Vulkan loader come from the system. From a command prompt, the options above work as on Linux.
 
-The program is built with MinGW-w64 against MSYS2's UCRT64 packages; PhysX, which needs MSVC (and CUDA for its GPU part), lives in `shader-cube-physx.dll`, which the program loads at runtime. Without it, the program runs without PhysX (the Galton board then uses the compute shaders).
+The program is built with MinGW-w64 against MSYS2's UCRT64 packages; PhysX, which needs MSVC (and CUDA for its GPU part), lives in `shader-cube-physx.dll`, which the program loads at runtime. Without it, the program still runs, with the compute shaders for both scenes.
 
 Building it:
 
@@ -203,7 +212,8 @@ Not supported: Shadertoy image and cubemap textures, video, sound (the importer 
 | `src/main.c` | the application: options, window, frame loop, bloom and tone mapping, offline recording, scene switching |
 | `src/scene_cube.c` | the shader cube: Shadertoy passes, the room and its lighting, the bouncing cube, debris |
 | `src/scene_galton.c` | the Galton board: its geometry (for both physics engines), shaders, camera and menu |
-| `src/gpuphys.c` | the compute-shader physics engine |
+| `src/gpurigid.c` | compute-shader physics: the cube scene's rigid bricks |
+| `src/gpuphys.c` | compute-shader physics: the Galton board's balls |
 | `src/ui.c` | the F1 menu: fonts (stb_truetype), widgets, keyboard and mouse |
 | `src/gfx.h` | the small rendering interface everything draws through (also compute shaders and storage buffers) |
 | `src/gfx_gl.c` | OpenGL ES 3.1 / OpenGL 4.3 backend (libepoxy) |

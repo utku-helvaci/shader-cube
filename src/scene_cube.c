@@ -21,6 +21,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "gpurigid.h"
 #include "physics.h"
 #include "plat.h"
 #include "ui.h"
@@ -98,15 +99,25 @@ static int g_grab_face = -1;    /* cube face (0..5) the mouse is pressing */
 static int g_focus_face = -1;   /* shader face index receiving keyboard */
 static unsigned char g_kbd[3][256];
 
-/* PhysX debris; changes from the menu are applied between frames. */
-enum { ENGINE_GPU, ENGINE_CPU, ENGINE_OFF };
+/* The debris: PhysX (GPU or CPU) or the compute shaders; changes from the
+ * menu are applied between frames. */
+enum { ENGINE_GPU, ENGINE_CPU, ENGINE_COMPUTE, ENGINE_OFF };
 static Phys *g_phys;
-static float *g_debris;
+static GpuRigid *g_rigid;
+static float *g_debris;   /* PhysX: the instance data, read each frame */
 static int g_nd, g_engine, g_engine_want, g_ndebris, g_ndebris_want;
 static double g_rebuild_at;
 static char g_phys_info[256];
 static float g_acc;
 static int g_substep;
+static const float STEP = 1.0f / 240.0f; /* the cube and the light move in these steps */
+
+/* The compute engine runs inside the frame: the cube's and the light's pose
+ * after each step since the last one, so it follows them as PhysX does. */
+typedef struct { float cube[3], rot[4], light[3]; } KinStep;
+#define MAX_KIN 32
+static KinStep g_kin[MAX_KIN];
+static int g_nkin;
 
 static const v3 ROOM_HALF = {7.0f, 4.5f, 7.0f};
 static const float CUBE_HALF = 1.1f;
@@ -787,18 +798,82 @@ static void sim_step(Sim *s, float dt, int cube_frozen) {
 /* ---------------------------------------------------------------- physics */
 
 static int engine_for_pref(int pref) {
-    if (pref == PHYS_PREF_OFF) return ENGINE_OFF;
-    if (pref == PHYS_PREF_CPU) return ENGINE_CPU;
-    if (pref == PHYS_PREF_GPU) return ENGINE_GPU;
-    return gfx->is_nvidia() ? ENGINE_GPU : ENGINE_CPU; /* auto (and compute: balls scene only) */
+    int physx = phys_available();
+    switch (pref) {
+    case PHYS_PREF_OFF: return ENGINE_OFF;
+    case PHYS_PREF_COMPUTE: return ENGINE_COMPUTE;
+    case PHYS_PREF_CPU: return physx ? ENGINE_CPU : ENGINE_COMPUTE;
+    case PHYS_PREF_GPU: return physx ? ENGINE_GPU : ENGINE_COMPUTE;
+    }
+    if (!physx) return ENGINE_COMPUTE;
+    return gfx->is_nvidia() ? ENGINE_GPU : ENGINE_CPU; /* auto */
 }
 
 static void physics_free(void) {
     phys_destroy(g_phys);
+    gpurigid_destroy(g_rigid);
     free(g_debris);
     g_phys = NULL;
+    g_rigid = NULL;
     g_debris = NULL;
     g_nd = 0;
+    g_nkin = 0;
+}
+
+typedef struct { unsigned s; } Rng;
+static float rng_next(Rng *r) {
+    r->s = r->s * 1664525u + 1013904223u;
+    return (float)(r->s >> 8) / 16777216.0f;
+}
+static float rng_range(Rng *r, float a, float b) { return a + (b - a) * rng_next(r); }
+
+/* Bricks on a shuffled jittered grid in the air, so they rain down at
+ * start-up, keeping clear of where the cube and the light begin.  The same
+ * boxes for every engine. */
+static PhysBody *make_debris(int want, int *count) {
+    const float cell = 0.5f;
+    const float *rh = &ROOM_HALF.x;
+    Rng rng = {0xD1CEu};
+    int nx = (int)((2.0f * rh[0] - 0.8f) / cell), nz = (int)((2.0f * rh[2] - 0.8f) / cell);
+    int layers = 1 + want / (nx * nz > 0 ? nx * nz : 1);
+    int ncells = nx * nz * (layers + 2), nc = 0;
+    int *cells = malloc(sizeof(int) * (size_t)ncells);
+    for (int i = 0; i < ncells; i++) {
+        int ix = i % nx, iz = (i / nx) % nz, iy = i / (nx * nz);
+        float x = -rh[0] + 0.4f + ((float)ix + 0.5f) * cell, z = -rh[2] + 0.4f + ((float)iz + 0.5f) * cell;
+        float y = -rh[1] + 1.2f + (float)iy * cell;
+        float dc = sqrtf(x * x + (y - 1.5f) * (y - 1.5f) + z * z);
+        float dl = sqrtf((x + 4) * (x + 4) + (y - 3) * (y - 3) + (z - 3) * (z - 3));
+        if (dc > 2.6f && dl > 0.9f) cells[nc++] = i;
+    }
+    for (int i = nc - 1; i > 0; i--) { /* Fisher-Yates */
+        int j = (int)(rng_next(&rng) * (float)(i + 1)) % (i + 1);
+        int t = cells[i]; cells[i] = cells[j]; cells[j] = t;
+    }
+    int n = want < nc ? want : nc;
+    PhysBody *b = calloc((size_t)(n ? n : 1), sizeof *b);
+    for (int k = 0; k < n; k++) {
+        int i = cells[k], ix = i % nx, iz = (i / nx) % nz, iy = i / (nx * nz);
+        PhysBody *o = &b[k];
+        o->pos[0] = -rh[0] + 0.4f + ((float)ix + rng_range(&rng, 0.3f, 0.7f)) * cell;
+        o->pos[1] = -rh[1] + 1.2f + (float)iy * cell;
+        o->pos[2] = -rh[2] + 0.4f + ((float)iz + rng_range(&rng, 0.3f, 0.7f)) * cell;
+        v3 axis = V3(rng_range(&rng, -1, 1), rng_range(&rng, -1, 1), rng_range(&rng, -1, 1));
+        float angle = rng_range(&rng, 0, 6.2831853f), len = v3len(axis);
+        if (len > 1e-3f) {
+            axis = v3scale(axis, sinf(angle * 0.5f) / len);
+            o->rot[0] = axis.x; o->rot[1] = axis.y; o->rot[2] = axis.z; o->rot[3] = cosf(angle * 0.5f);
+        } else {
+            o->rot[3] = 1.0f;
+        }
+        o->half[0] = rng_range(&rng, 0.05f, 0.16f);
+        o->half[1] = rng_range(&rng, 0.05f, 0.12f);
+        o->half[2] = rng_range(&rng, 0.05f, 0.16f);
+        o->material = (float)((int)(rng_next(&rng) * 4.0f) & 3);
+    }
+    free(cells);
+    *count = n;
+    return b;
 }
 
 static void physics_create(void) {
@@ -811,15 +886,31 @@ static void physics_create(void) {
         snprintf(g_phys_info, sizeof g_phys_info, "%s", g_engine == ENGINE_OFF ? "debris off" : "no debris");
         return;
     }
-    /* PhysX on the GPU only when asked (auto: when rendering on NVIDIA, i.e.
-     * prime-run), so plain runs leave the dGPU alone. */
-    PhysDesc pd = {.room_half = {ROOM_HALF.x, ROOM_HALF.y, ROOM_HALF.z}, .cube_half = CUBE_HALF,
-                   .light_radius = LIGHT_RADIUS, .debris = g_ndebris, .gpu = g_engine == ENGINE_GPU,
-                   .seed = 0xD1CEu};
-    g_phys = phys_create(&pd, g_phys_info, sizeof g_phys_info);
+    int n;
+    PhysBody *bodies = make_debris(g_ndebris, &n);
+    if (g_engine == ENGINE_COMPUTE) {
+        GpuRigidDesc rd = {.room_half = {ROOM_HALF.x, ROOM_HALF.y, ROOM_HALF.z}, .cube_half = CUBE_HALF,
+                           .light_radius = LIGHT_RADIUS, .bodies = bodies, .nbodies = n, .gravity = GRAVITY,
+                           .restitution = 0.3f, .friction = 0.5f, .density = 600.0f};
+        g_rigid = gpurigid_create(&rd, g_phys_info, sizeof g_phys_info);
+        if (!g_rigid && phys_available()) { /* no compute shaders here: PhysX instead */
+            printf("%s; using PhysX\n", g_phys_info);
+            g_engine = g_engine_want = gfx->is_nvidia() ? ENGINE_GPU : ENGINE_CPU;
+        }
+    }
+    if (g_engine != ENGINE_COMPUTE) {
+        /* PhysX on the GPU only when asked (auto: when rendering on NVIDIA,
+         * i.e. prime-run), so plain runs leave the dGPU alone. */
+        PhysDesc pd = {.room_half = {ROOM_HALF.x, ROOM_HALF.y, ROOM_HALF.z}, .cube_half = CUBE_HALF,
+                       .light_radius = LIGHT_RADIUS, .bodies = bodies, .nbodies = n,
+                       .gpu = g_engine == ENGINE_GPU, .seed = 0xD1CEu};
+        g_phys = phys_create(&pd, g_phys_info, sizeof g_phys_info);
+        if (g_phys) g_debris = calloc((size_t)(n ? n : 1), GFX_INST_STRIDE);
+    }
+    g_nd = g_rigid ? gpurigid_count(g_rigid) : 0;
+    free(bodies);
     printf("%s\n", g_phys_info);
     fflush(stdout);
-    if (g_phys) g_debris = calloc((size_t)g_ndebris, GFX_INST_STRIDE);
     app_set_title_dirty();
 }
 
@@ -1104,14 +1195,17 @@ static void draw_room(GfxTex *dst) {
     d.count = 36;
     gfx->draw(&d);
 
-    /* PhysX debris, instanced */
+    /* The debris, instanced: from PhysX through memory, or straight from
+     * the compute engine's buffer */
     if (g_nd > 0) {
         d.prog = G.debris;
         d.vbuf = G.cube_vb;
-        d.inst = g_debris;
+        d.inst = g_rigid ? NULL : g_debris;
+        d.inst_buf = g_rigid ? gpurigid_instances(g_rigid) : NULL;
         d.ninst = g_nd;
         gfx->draw(&d);
         d.inst = NULL;
+        d.inst_buf = NULL;
         d.ninst = 0;
     }
 
@@ -1186,11 +1280,16 @@ static void cube_update(float dt) {
         gfx->wait_idle();
         physics_create();
     }
-    const float STEP = 1.0f / 240.0f;
     g_acc += dt;
     while (g_acc >= STEP) {
         sim_step(&g_sim, STEP, g_grab_face >= 0);
         g_acc -= STEP;
+        if (g_rigid && g_nkin < MAX_KIN) { /* for the compute engine, in the frame */
+            KinStep *k = &g_kin[g_nkin++];
+            k->cube[0] = g_sim.cpos.x; k->cube[1] = g_sim.cpos.y; k->cube[2] = g_sim.cpos.z;
+            k->rot[0] = g_sim.crot.x; k->rot[1] = g_sim.crot.y; k->rot[2] = g_sim.crot.z; k->rot[3] = g_sim.crot.w;
+            k->light[0] = g_sim.lpos.x; k->light[1] = g_sim.lpos.y; k->light[2] = g_sim.lpos.z;
+        }
         if (g_phys && ++g_substep == 2) { /* PhysX at 120 Hz */
             g_substep = 0;
             float cp[3] = {g_sim.cpos.x, g_sim.cpos.y, g_sim.cpos.z};
@@ -1202,9 +1301,10 @@ static void cube_update(float dt) {
             phys_step(g_phys, 2 * STEP);
         }
     }
-    if (g_phys && g_blast) {
+    if (g_blast) {
         float c[3] = {g_sim.cpos.x, -ROOM_HALF.y, g_sim.cpos.z};
-        phys_blast(g_phys, c, 7.0f);
+        if (g_phys) phys_blast(g_phys, c, 7.0f);
+        gpurigid_blast(g_rigid, c, 7.0f);
     }
     g_blast = 0;
     if (g_phys) g_nd = phys_debris(g_phys, g_debris);
@@ -1223,6 +1323,10 @@ static void cube_render(GfxTex *dst, float dt) {
     gfx->upload(g_kbd_tex, g_kbd);
     memset(g_kbd[1], 0, 256);
 
+    /* The compute engine's steps since the last frame. */
+    for (int k = 0; k < g_nkin; k++) gpurigid_step(g_rigid, STEP, g_kin[k].cube, g_kin[k].rot, g_kin[k].light);
+    g_nkin = 0;
+
     /* 1. Run each face's Shadertoy passes. */
     if (!app.paused)
         for (int i = 0; i < g_nfaces; i++)
@@ -1240,9 +1344,9 @@ static void cube_render(GfxTex *dst, float dt) {
 }
 
 static void cube_menu(void) {
-    static const char *const engines[] = {"PhysX · GPU (CUDA)", "PhysX · CPU", "Off"};
+    static const char *const engines[] = {"PhysX · GPU (CUDA)", "PhysX · CPU", "Compute shaders", "Off"};
     ui_section("Debris physics");
-    if (ui_choice("Engine", &g_engine_want, engines, 3)) g_rebuild_at = plat_time();
+    if (ui_choice("Engine", &g_engine_want, engines, 4)) g_rebuild_at = plat_time();
     if (ui_islider("Bodies", &g_ndebris_want, 0, 3000, 50)) g_rebuild_at = plat_time() + 0.4;
     if (ui_button("Blast the debris  (F8)")) g_blast = 1;
     ui_text("Status", g_phys_info);
